@@ -49,5 +49,5 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
           sha256sum *.deb > SHA256SUMS
           gh release create "$tag" --target "$GITHUB_SHA" --title "SNS Camera $tag" \
-            --notes "Native C++ and Qt camera for Ubuntu 24.04. Frosted controls, hardware settings, live color controls, burst photos, timers, MP4 and MKV recording. Click Update in this version to install future releases. Ubuntu may request authorization." \
+            --notes "High-quality H.264 recording, MP4 by default, separate photo and video folders, circular shutter and mode selector, countdown in both modes, live recording FPS and mirrored preview." \
             *.deb SHA256SUMS

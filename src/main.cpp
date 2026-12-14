@@ -1,5 +1,7 @@
 #include "device.h"
 #include "view.h"
+#include "controls.h"
+#include <atomic>
 #include "update.h"
 #include <QtConcurrent>
 #include <gst/app/gstappsink.h>
@@ -16,11 +18,18 @@ class Camera : public View {
     int frames = 0, remaining = 0, seconds = 0;
     bool recording = false, stopping = false, closing = false, updating = false;
     bool test;
-    QString folder, recordingPath;
+    QString photos, videos, recordingPath;
+    std::atomic<int> encoded{0};
+    QElapsedTimer rateClock;
+    QString videoRate;
+    QImage pendingThumb;
     QWidget header{this}, dock{this}, drawer{this};
     QTabWidget tabs;
     QLabel message, meter;
-    QPushButton photo{"Photo"}, video{"Record"}, updateButton{"Update"};
+    Shutter shutter;
+    Gallery gallery;
+    ModeButton photo{false}, video{true};
+    QPushButton updateButton{"Update"};
     QComboBox cameras, modes, rotation, photoType, videoType, speed, gridBox;
     QCheckBox mic, flip, mirror, stamp;
     QSpinBox timer, count, interval, quality, bitrate, limit;
@@ -31,8 +40,11 @@ class Camera : public View {
 
     void resizeEvent(QResizeEvent*) override {
         header.setGeometry(14, 12, width()-28, 54);
-        dock.setGeometry((width()-560)/2, height()-84, 560, 68);
-        drawer.setGeometry(width()-410, 76, 396, height()-170);
+        dock.setGeometry(width()-85,90,54,100);
+        shutter.move(width()-102,height()-112);
+        gallery.move(width()-88,height()-196);
+        meter.setGeometry(16,height()-60,182,44);
+        drawer.setGeometry(width()-510, 76, 396, height()-170);
     }
     QFormLayout *page(QString title) {
         auto scroll = new QScrollArea;
@@ -69,7 +81,7 @@ class Camera : public View {
     }
     void layoutControls() {
         auto top = new QHBoxLayout(&header);
-        auto bottom = new QHBoxLayout(&dock);
+        auto bottom = new QVBoxLayout(&dock);
         auto button = [this](QBoxLayout *row, QString text, auto action){
             auto b = new QPushButton(text);
             row->addWidget(b);
@@ -83,11 +95,16 @@ class Camera : public View {
         top->addWidget(&updateButton);
         button(top,"Fullscreen",[this]{ toggleFull(); });
         button(top,"Settings",[this]{ drawer.setVisible(!drawer.isVisible()); update(); });
-        bottom->addWidget(&meter);
+        bottom->setSpacing(0);
+        bottom->setContentsMargins(0,0,0,0);
         bottom->addWidget(&photo);
         bottom->addWidget(&video);
-        button(bottom,"Gallery",[this]{ QDesktopServices::openUrl(QUrl::fromLocalFile(folder)); });
-        photo.setStyleSheet("background:#eff5ff;color:#15202d;font-weight:bold;padding:12px 26px");
+        photo.setChecked(true);
+        shutter.setParent(this);
+        gallery.setParent(this);
+        meter.setParent(this);
+        meter.setAlignment(Qt::AlignCenter);
+        meter.setStyleSheet("background:rgba(12,15,20,155);border-radius:16px;font-weight:bold");
         auto side = new QVBoxLayout(&drawer);
         side->addWidget(&tabs);
         auto source = page("Camera");
@@ -99,7 +116,7 @@ class Camera : public View {
         rotation.addItems({"0°","90°","180°","270°"});
         gridBox.addItems({"Off","Thirds","4 × 4","Square halves"});
         configure(source,"Rotation",rotation);
-        configure(source,"Mirror preview",mirror);
+        configure(source,"Mirror preview",mirror,0,1,1);
         configure(source,"Flip output",flip);
         configure(source,"Grid",gridBox);
         configure(source,"Glass opacity",opacity,90,240,155);
@@ -117,7 +134,7 @@ class Camera : public View {
         });
         auto capture = page("Capture");
         photoType.addItems({"PNG","JPEG"});
-        videoType.addItems({"MKV","MP4"});
+        videoType.addItems({"MP4","MKV"});
         speed.addItems({"ultrafast","veryfast","fast","medium"});
         configure(capture,"Photo format",photoType);
         configure(capture,"JPEG quality",quality,1,100,96);
@@ -125,18 +142,33 @@ class Camera : public View {
         configure(capture,"Timer (s)",timer,0,60);
         configure(capture,"Burst shots",count,1,100,1);
         configure(capture,"Interval (ms)",interval,150,60000,500);
-        configure(capture,"Container",videoType);
+        configure(capture,"Video format",videoType);
         configure(capture,"Microphone",mic);
         configure(capture,"H.264 preset",speed,0,3,1);
-        configure(capture,"Bitrate (kbps)",bitrate,500,100000,16000);
+        configure(capture,"Video bitrate (kbps)",bitrate,0,150000,0);
+        bitrate.setSpecialValueText("High quality · CRF 16");
+        bitrate.setSingleStep(500);
         configure(capture,"Stop after (s, 0 off)",limit,0,86400);
-        auto location = new QPushButton("Choose save folder");
-        capture->addRow(location);
-        folder = prefs.value("folder",QDir::homePath()+"/SNS Captures").toString();
-        connect(location,&QPushButton::clicked,this,[this]{
-            auto dir = QFileDialog::getExistingDirectory(this,"Save captures",folder);
-            if (!dir.isEmpty()) prefs.setValue("folder",folder=dir);
-        });
+        QString root = prefs.value("folder",QDir::homePath()+"/SNS Captures").toString();
+        photos = prefs.value("photos",QDir(root).filePath("Photos")).toString();
+        videos = prefs.value("videos",QDir(root).filePath("Videos")).toString();
+        for (bool movie : {false,true}) {
+            auto location = new QPushButton(movie ? videos : photos);
+            location->setToolTip(location->text());
+            location->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+            capture->addRow(movie ? "Video folder" : "Photo folder",location);
+            connect(location,&QPushButton::clicked,this,[this,location,movie]{
+                QString &folder = movie ? videos : photos;
+                auto dir = QFileDialog::getExistingDirectory(this,"Save captures",folder);
+                if (dir.isEmpty()) return;
+                folder = dir;
+                prefs.setValue(movie?"videos":"photos",dir);
+                location->setText(dir);
+                location->setToolTip(dir);
+                (movie ? gallery.movie : gallery.still) = {};
+                gallery.update();
+            });
+        }
         hardware = page("Device");
         panels = {&header,&dock,&drawer};
         drawer.hide();
@@ -185,8 +217,7 @@ class Camera : public View {
         bus = nullptr;
         image = {};
         recording = stopping = false;
-        video.setText("Record");
-        video.setStyleSheet("");
+        cancelPhotos();
         tabs.setEnabled(true);
         meter.clear();
         update();
@@ -223,11 +254,13 @@ class Camera : public View {
                 "t. ! queue leaky=downstream max-size-buffers=1 ! videoconvert ! video/x-raw,format=BGRA "
                 "! appsink name=preview max-buffers=1 drop=true sync=false wait-on-eos=false ";
         if (record) {
-            bool mp4 = videoType.currentIndex();
-            recordingPath = pathFor(mp4 ? "mp4" : "mkv");
+            bool mp4 = videoType.currentIndex()==0;
+            recordingPath = pathFor(videos,mp4 ? "mp4" : "mkv");
+            QString rate = bitrate.value() ? QString("bitrate=%1").arg(bitrate.value()) :
+                                             QString("pass=qual quantizer=16");
             spec += QString("t. ! queue ! videoconvert ! video/x-raw,format=I420 ! x264enc tune=zerolatency "
-                            "speed-preset=%1 bitrate=%2 ! h264parse ! %3 name=mux ! filesink name=output ")
-                .arg(speed.currentText()).arg(bitrate.value()).arg(mp4?"mp4mux":"matroskamux");
+                            "speed-preset=%1 %2 ! h264parse name=frames ! video/x-h264,alignment=au ! %3 name=mux ! filesink name=output ")
+                .arg(speed.currentText()).arg(rate).arg(mp4?"mp4mux":"matroskamux");
             if (mic.isChecked()) {
                 spec += test ? "audiotestsrc is-live=true" : "pulsesrc";
                 spec += " ! queue ! audioconvert ! audioresample ! ";
@@ -245,6 +278,17 @@ class Camera : public View {
             return;
         }
         if (record) {
+            encoded = 0;
+            videoRate = "— FPS";
+            auto parser = gst_bin_get_by_name(GST_BIN(pipeline),"frames");
+            auto pad = gst_element_get_static_pad(parser,"src");
+            gst_pad_add_probe(pad,GST_PAD_PROBE_TYPE_BUFFER,
+                [](GstPad*,GstPadProbeInfo*,gpointer data){
+                    static_cast<Camera*>(data)->encoded.fetch_add(1,std::memory_order_relaxed);
+                    return GST_PAD_PROBE_OK;
+                },this,nullptr);
+            gst_object_unref(pad);
+            gst_object_unref(parser);
             auto file = gst_bin_get_by_name(GST_BIN(pipeline),"output");
             g_object_set(file,"location",QFile::encodeName(recordingPath).constData(),nullptr);
             gst_object_unref(file);
@@ -259,15 +303,15 @@ class Camera : public View {
         }
         recording = record;
         tabs.setEnabled(!record);
-        video.setText(record?"Stop":"Record");
-        if (record) video.setStyleSheet("background:#ce3548");
+        syncButtons();
+        rateClock.start();
         message.setText(record ? "● Recording" : modes.currentText());
         frames = 0;
         frameClock.start();
         elapsed.start();
     }
 
-    QString pathFor(QString extension) {
+    QString pathFor(const QString &folder,QString extension) {
         QDir().mkpath(folder);
         return QDir(folder).filePath(QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"."+extension);
     }
@@ -291,6 +335,7 @@ class Camera : public View {
                 g_error_free(error);
             }
             gst_message_unref(msg);
+            if (success && !image.isNull()) gallery.movie = thumbnail();
             bool retry = recording;
             shutdown();
             if (closing) { close(); return; }
@@ -300,7 +345,11 @@ class Camera : public View {
             return;
         }
         if (recording && !stopping) {
-            meter.setText(QTime(0,0).addSecs(elapsed.elapsed()/1000).toString("hh:mm:ss"));
+            if (rateClock.elapsed()>=1000) {
+                videoRate = QString::number(qRound(encoded.exchange(0)*1000./rateClock.elapsed()))+" FPS";
+                rateClock.restart();
+            }
+            meter.setText(QTime(0,0).addSecs(elapsed.elapsed()/1000).toString("hh:mm:ss")+"   "+videoRate);
             if (limit.value() && elapsed.elapsed()>=limit.value()*1000LL) stopVideo();
         }
         auto sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink),0);
@@ -325,7 +374,8 @@ class Camera : public View {
     void shoot() {
         if (remaining<=0 || writer.isRunning()) return;
         if (image.isNull()) { cancelPhotos(); return; }
-        lastPhoto = pathFor(photoType.currentIndex()?"jpg":"png");
+        lastPhoto = pathFor(photos,photoType.currentIndex()?"jpg":"png");
+        pendingThumb = thumbnail();
         auto file = lastPhoto;
         auto mark = stamp.isChecked();
         int level = photoType.currentIndex()?quality.value():-1;
@@ -348,27 +398,50 @@ class Camera : public View {
         delay.stop();
         burst.stop();
         countdown.clear();
-        photo.setText("Photo");
+        syncButtons();
         update();
     }
-    void takePhoto() {
-        if (remaining) { cancelPhotos(); return; }
-        if (image.isNull() || writer.isRunning() || updating) return;
-        remaining = count.value();
+    QImage thumbnail() const {
+        return image.scaled(60,60,Qt::KeepAspectRatioByExpanding,Qt::SmoothTransformation);
+    }
+    void syncButtons() {
+        bool active = recording || remaining || delay.isActive();
+        video.setEnabled(!active);
+        photo.setEnabled(!active);
+        tabs.setEnabled(!active);
+        shutter.video = gallery.video = video.isChecked();
+        shutter.active = active;
+        shutter.setAccessibleName(recording ? "Stop video" : active ? "Cancel timer or burst" :
+                                   shutter.video ? "Start video" : "Take photo");
+        shutter.setToolTip(shutter.accessibleName());
+        gallery.setToolTip(gallery.video ? videos : photos);
+        gallery.setAccessibleName(gallery.video ? "Open videos" : "Open photos");
+        gallery.update();
+        shutter.update();
+    }
+    void fire() {
+        delay.stop();
+        countdown.clear();
+        if (image.isNull()) { cancelPhotos(); return; }
+        if (video.isChecked()) start(true);
+        else shoot();
+    }
+    void capture() {
+        if (updating || stopping) return;
+        if (recording) { stopVideo(); return; }
+        if (remaining || delay.isActive()) { cancelPhotos(); return; }
+        if (image.isNull() || writer.isRunning()) return;
+        if (rebuild.isActive()) return;
+        remaining = video.isChecked() ? 0 : count.value();
         seconds = timer.value();
-        photo.setText("Cancel");
-        if (!seconds) shoot();
-        else {
+        if (seconds) {
             countdown = QString::number(seconds);
             delay.start(1000);
         }
+        syncButtons();
+        if (!seconds) fire();
     }
     void toggleFull() { isFullScreen()?showNormal():showFullScreen(); }
-    void toggleVideo() {
-        if (updating || stopping) return;
-        if (recording) stopVideo();
-        else if (!image.isNull()) { cancelPhotos(); start(true); }
-    }
     void closeEvent(QCloseEvent *event) override {
         if (updating) { event->ignore(); return; }
         if (recording) {
@@ -400,8 +473,15 @@ public:
         layoutControls();
         connect(&cameras,&QComboBox::activated,this,[this]{ selectCamera(); });
         connect(&modes,&QComboBox::activated,this,[this]{ start(false); });
-        connect(&photo,&QPushButton::clicked,this,&Camera::takePhoto);
-        connect(&video,&QPushButton::clicked,this,&Camera::toggleVideo);
+        connect(&video,&QAbstractButton::toggled,this,[this]{ syncButtons(); });
+        connect(&photo,&QAbstractButton::toggled,this,[this]{ syncButtons(); });
+        connect(&shutter,&QAbstractButton::clicked,this,&Camera::capture);
+        connect(&gallery,&QAbstractButton::clicked,this,[this]{
+            auto folder = video.isChecked() ? videos : photos;
+            if (!QDir().mkpath(folder) || !QDesktopServices::openUrl(QUrl::fromLocalFile(folder)))
+                message.setText("Cannot open folder");
+        });
+        syncButtons();
         for (auto slider : {&brightness,&contrast,&saturation,&hue,&opacity})
             connect(slider,&QSlider::valueChanged,this,&Camera::adjust);
         connect(&gridBox,&QComboBox::currentIndexChanged,this,&Camera::adjust);
@@ -411,14 +491,19 @@ public:
         connect(&rebuild,&QTimer::timeout,this,[this]{ start(false); });
         connect(&rotation,&QComboBox::activated,this,[this]{ start(false); });
         connect(&flip,&QCheckBox::toggled,this,[this]{ start(false); });
+        delay.setTimerType(Qt::PreciseTimer);
         connect(&delay,&QTimer::timeout,this,[this]{
             if (--seconds>0) countdown = QString::number(seconds);
-            else { countdown.clear(); delay.stop(); shoot(); }
+            else fire();
         });
         connect(&burst,&QTimer::timeout,this,&Camera::shoot);
         connect(&writer,&QFutureWatcher<bool>::finished,this,[this]{
             if (!writer.result()) { cancelPhotos(); message.setText("Photo save failed"); }
-            else message.setText("Saved "+QFileInfo(lastPhoto).fileName());
+            else {
+                gallery.still = pendingThumb;
+                gallery.update();
+                message.setText("Saved "+QFileInfo(lastPhoto).fileName());
+            }
         });
         updater.status = [this](QString text){ message.setText(text); };
         updater.finish = [this](QString text){
@@ -434,7 +519,7 @@ public:
             else { start(false); updater.finish("Restart SNS Camera manually"); }
         };
         connect(&updateButton,&QPushButton::clicked,this,[this]{
-            if (recording || remaining || writer.isRunning()) {
+            if (recording || remaining || delay.isActive() || writer.isRunning()) {
                 message.setText("Finish capturing before updating");
                 return;
             }
@@ -443,8 +528,10 @@ public:
             updater.check();
         });
         new QShortcut(QKeySequence("F11"),this,[this]{ toggleFull(); });
-        new QShortcut(QKeySequence("Space"),this,[this]{ takePhoto(); });
-        new QShortcut(QKeySequence("Ctrl+R"),this,[this]{ toggleVideo(); });
+        new QShortcut(QKeySequence("Space"),this,[this]{ capture(); });
+        new QShortcut(QKeySequence("Ctrl+R"),this,[this]{
+            if (!remaining && !delay.isActive()) { video.setChecked(true); capture(); }
+        });
         new QShortcut(QKeySequence("Escape"),this,[this]{ drawer.hide(); showNormal(); });
         connect(&refresh,&QTimer::timeout,this,&Camera::poll);
         refresh.start(10);
@@ -452,24 +539,42 @@ public:
     }
     ~Camera() override { shutdown(); }
     void smoke() {
-        folder = QDir::tempPath()+"/sns-test-"+QString::number(QCoreApplication::applicationPid());
+        QString root = QDir::tempPath()+"/sns-test-"+QString::number(QCoreApplication::applicationPid());
+        photos = root+"/Photos";
+        videos = root+"/Videos";
         drawer.show();
         mic.setChecked(true);
-        QTimer::singleShot(1800,this,[this]{ takePhoto(); toggleVideo(); });
-        QTimer::singleShot(4100,this,[this]{ stopVideo(); });
+        bool defaults = mirrored && videoType.currentText()=="MP4" && !bitrate.value();
+        QTimer::singleShot(1600,this,[this]{ shutter.click(); });
+        QTimer::singleShot(2300,this,[this]{
+            video.click();
+            timer.setValue(1);
+            shutter.click();
+        });
         QTimer::singleShot(5700,this,[this]{
+            if (recording && videoRate!="— FPS" && videoRate!="0 FPS") shutter.click();
+        });
+        QTimer::singleShot(7000,this,[this]{
+            photo.click();
             videoType.setCurrentIndex(1);
             photoType.setCurrentIndex(1);
             rotation.setCurrentIndex(1);
             zoom.setValue(120);
         });
-        QTimer::singleShot(7200,this,[this]{ takePhoto(); toggleVideo(); });
-        QTimer::singleShot(9500,this,[this]{ stopVideo(); });
-        QTimer::singleShot(11500,this,[this]{
-            qInfo() << folder << message.text();
-            bool ok = !recording && !image.isNull();
+        QTimer::singleShot(8200,this,[this]{ shutter.click(); });
+        QTimer::singleShot(10000,this,[this]{
+            timer.setValue(0);
+            video.click();
+            shutter.click();
+        });
+        QTimer::singleShot(12300,this,[this]{ shutter.click(); });
+        QTimer::singleShot(14500,this,[this,defaults]{
+            qInfo() << photos << videos << message.text() << videoRate;
+            bool ok = defaults && !recording && !image.isNull() &&
+                      !gallery.still.isNull() && !gallery.movie.isNull();
             for (QString ext : {"png","jpg","mkv","mp4"}) {
-                auto list = QDir(folder).entryInfoList({"*."+ext});
+                bool movie = ext=="mkv" || ext=="mp4";
+                auto list = QDir(movie?videos:photos).entryInfoList({"*."+ext});
                 if (list.size()!=1 || list.first().size()<200) ok=false;
             }
             QCoreApplication::exit(ok?0:1);
@@ -483,7 +588,7 @@ int main(int argc,char **argv) {
     app.setOrganizationName("SNS");
     app.setApplicationName("Camera");
     bool test = app.arguments().contains("--smoke-test");
-    if (test) app.setApplicationName("CameraTest");
+    if (test) app.setApplicationName("CameraTest-"+QString::number(app.applicationPid()));
     Camera camera(test);
     camera.show();
     if (test) camera.smoke();
