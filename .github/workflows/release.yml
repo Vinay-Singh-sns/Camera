@@ -1,0 +1,31 @@
+name: Build and release SNS Camera
+on:
+  push:
+    branches: [main]
+    paths: [VERSION, .github/workflows/release.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build both Ubuntu packages
+        run: |
+          bash build.sh amd64
+          bash build.sh arm64
+          sha256sum *.deb > SHA256SUMS
+      - name: Install and test photo and video capture
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth ./sns-camera_*_amd64.deb
+          xvfb-run -a /usr/bin/python3 smoke.py
+      - name: Publish versioned installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(cat VERSION)"
+          gh release create "$tag" --target "$GITHUB_SHA" --title "SNS Camera $tag" \
+            --notes "Ubuntu desktop packages for amd64 and arm64. Includes PNG photos, H.264 video, optional microphone audio and in-app updates. See README for installation and supported camera modes." \
+            *.deb SHA256SUMS
