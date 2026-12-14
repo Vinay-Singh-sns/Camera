@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-app = runpy.run_path("/usr/bin/sns-camera")
+app = runpy.run_path("/usr/bin/sns-camera", run_name="sns_camera")
 Gtk, Gst = app["Gtk"], app["Gst"]
 parse = Gst.parse_launch
 
