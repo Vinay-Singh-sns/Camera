@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=SNS Camera
+Type=Application
+Exec=/usr/bin/sns-camera
+Icon=camera-photo
+Terminal=false
+Categories=AudioVideo;Photography;
