@@ -545,30 +545,48 @@ public:
         drawer.show();
         mic.setChecked(true);
         bool defaults = mirrored && videoType.currentText()=="MP4" && !bitrate.value();
-        QTimer::singleShot(1600,this,[this]{ shutter.click(); });
-        QTimer::singleShot(2300,this,[this]{
-            video.click();
-            timer.setValue(1);
-            shutter.click();
+        auto sequence = new QTimer(this);
+        QTimer::singleShot(60000,this,[this]{
+            qWarning() << "Capture timeout" << message.text() << videoRate << recording << remaining;
+            QCoreApplication::exit(1);
         });
-        QTimer::singleShot(5700,this,[this]{
-            if (recording && videoRate!="— FPS" && videoRate!="0 FPS") shutter.click();
-        });
-        QTimer::singleShot(7000,this,[this]{
-            photo.click();
-            videoType.setCurrentIndex(1);
-            photoType.setCurrentIndex(1);
-            rotation.setCurrentIndex(1);
-            zoom.setValue(120);
-        });
-        QTimer::singleShot(8200,this,[this]{ shutter.click(); });
-        QTimer::singleShot(10000,this,[this]{
-            timer.setValue(0);
-            video.click();
-            shutter.click();
-        });
-        QTimer::singleShot(12300,this,[this]{ shutter.click(); });
-        QTimer::singleShot(14500,this,[this,defaults]{
+        connect(sequence,&QTimer::timeout,this,[this,defaults,stage=0]() mutable {
+            if (image.isNull() || rebuild.isActive() || delay.isActive() ||
+                remaining || writer.isRunning() || stopping) return;
+            switch (stage) {
+            case 0:
+                shutter.click();
+                break;
+            case 1:
+                if (gallery.still.isNull()) return;
+                video.click();
+                timer.setValue(1);
+                shutter.click();
+                break;
+            case 2:
+            case 6:
+                if (!recording || elapsed.elapsed()<2000 || videoRate=="— FPS" || videoRate=="0 FPS") return;
+                shutter.click();
+                break;
+            case 3:
+                photo.click();
+                videoType.setCurrentIndex(1);
+                photoType.setCurrentIndex(1);
+                rotation.setCurrentIndex(1);
+                zoom.setValue(120);
+                break;
+            case 4:
+                shutter.click();
+                break;
+            case 5:
+                timer.setValue(0);
+                video.click();
+                shutter.click();
+                break;
+            case 7:
+                break;
+            }
+            if (stage++ < 7) return;
             qInfo() << photos << videos << message.text() << videoRate;
             bool ok = defaults && !recording && !image.isNull() &&
                       !gallery.still.isNull() && !gallery.movie.isNull();
@@ -579,6 +597,7 @@ public:
             }
             QCoreApplication::exit(ok?0:1);
         });
+        sequence->start(100);
     }
 };
 
